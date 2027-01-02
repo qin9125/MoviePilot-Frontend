@@ -323,6 +323,16 @@ describe('login page orchestration', () => {
     expect(useAuthStore().token).toBe('synthetic-token')
   })
 
+  it('仅媒体库权限用户在只配置外部媒体服务器时也可直接登录进入媒体库', async () => {
+    mocks.navMenus = [{ title: '搜索', to: '/resource', permission: 'search' }]
+    mocks.pluginApi.post.mockResolvedValue(loginResponse({ permissions: { library: true } }))
+    const { container } = await renderLogin()
+    mocks.api.get.mockResolvedValue([{ name: 'Emby-客厅', type: 'emby' }])
+    await submitPassword(container)
+    await waitFor(() => expect(mocks.router.push).toHaveBeenCalledWith('/media-library/local'))
+    expect(useAuthStore().token).toBe('synthetic-token')
+  })
+
   it('上个账号的入口、同名远端服务均不能作为当前用户的分库授权', async () => {
     mocks.navMenus = [{ title: '媒体库', to: '/media-library/local' }]
     mocks.pluginApi.post.mockResolvedValue(loginResponse({ permissions: { library: true } }))

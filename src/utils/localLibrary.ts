@@ -1,5 +1,6 @@
 import { computed, ref } from 'vue'
 import type { Composer } from 'vue-i18n'
+import { isMusicEnabled } from '@/utils/musicFeature'
 
 /** 本地库与后端约定的保留名称。 */
 export const LOCAL_SERVER = 'MoviePilot Local'
@@ -64,29 +65,57 @@ export function localLibraryActive(settings?: LibrarySettings): boolean {
   return settings?.enabled !== false && Boolean(settings?.folders?.length)
 }
 
-let visibilityRevision = 0
+/** 判断客户端条目是否为当前可用的媒体库来源（关闭音乐时排除 Navidrome，且拒绝同名远端服务伪装本地库）。 */
+export function isAvailableMediaServerClient(
+  client?: { name?: string | null; type?: string | null } | null,
+  musicAllowed = isMusicEnabled(),
+): client is { name: string; type: string } {
+  if (!client?.name || !client?.type) return false
+  const type = client.type.trim().toLowerCase()
+  if (!musicAllowed && type === 'navidrome') return false
+  if (client.name === LOCAL_SERVER && type !== 'local') return false
+  return true
+}
 
-/** 应用新授权并作废此前尚未返回的菜单请求。 */
+/** 过滤出当前会话实际可用的媒体服务器列表。 */
+export function filterAvailableMediaServerClients<T extends { name?: string | null; type?: string | null }>(
+  clients: readonly T[] | null | undefined,
+  musicAllowed = isMusicEnabled(),
+): Array<T & { name: string; type: string }> {
+  if (!Array.isArray(clients)) return []
+  return clients.filter((client): client is T & { name: string; type: string } =>
+    isAvailableMediaServerClient(client, musicAllowed),
+  )
+}
+
+let localVisibilityRevision = 0
+let mountedServerVisibilityRevision = 0
+
+/** 应用新授权并作废此前尚未返回的本地库可见性请求。 */
 export function setLocalLibraryVisible(visible: boolean): void {
-  visibilityRevision++
+  localVisibilityRevision++
   hasLocalLibrary.value = visible
 }
 
-/** 应用已挂载媒体服务器的可用性，供媒体库导航显隐使用。 */
+/** 应用已挂载媒体服务器的可用性，并作废此前尚未返回的外部服务器可见性请求。 */
 export function setMountedMediaServerVisible(visible: boolean): void {
-  visibilityRevision++
+  mountedServerVisibilityRevision++
   hasMountedMediaServer.value = visible
 }
 
-/** 在身份变化或页面重新可见时核对本人权限，晚到的响应不能覆盖刚保存的总开关。 */
+/** 在身份变化或页面重新可见时核对本人权限，晚到的响应不能覆盖刚保存的总开关或已更新的服务器状态。 */
 export async function refreshLocalLibraryVisibility(
   clients: () => Promise<{ name: string; type: string }[]>,
 ): Promise<void> {
-  const revision = ++visibilityRevision
-  const rows = await clients()
-  if (visibilityRevision === revision) {
-    setLocalLibraryVisible(rows.some(row => row.name === LOCAL_SERVER && row.type === 'local'))
-    hasMountedMediaServer.value = rows.some(row => row.name !== LOCAL_SERVER || row.type !== 'local')
+  const localRevision = ++localVisibilityRevision
+  const mountedRevision = ++mountedServerVisibilityRevision
+  const rawRows = await clients()
+  const rows = filterAvailableMediaServerClients(rawRows)
+  if (localVisibilityRevision === localRevision) {
+    hasLocalLibrary.value = rows.some(row => row.name === LOCAL_SERVER && row.type.toLowerCase() === 'local')
+  }
+  if (mountedServerVisibilityRevision === mountedRevision) {
+    hasMountedMediaServer.value = rows.some(row => row.name !== LOCAL_SERVER || row.type.toLowerCase() !== 'local')
   }
 }
 

@@ -104,6 +104,7 @@ export default {
     'seasonsTitle': '分季',
     'episodesTitle': '剧集列表',
     'seasonEpisodesTitle': '同季剧集',
+    'collectionItemsTitle': '合集内容',
     'castTitle': '演职员',
     'mediaSpecTitle': '播放规格',
     'videoTrack': '视频',

@@ -11,12 +11,14 @@ import {
   formatVideoResolutionTier,
   hasLocalLibrary,
   hasMountedMediaServer,
+  hasMediaLibrary,
   LOCAL_SERVER,
   localResource,
   mediaServerResource,
   localSourceChoices,
   refreshLocalLibraryVisibility,
   resolveOptimalLocalSource,
+  setLocalLibraryVisible,
   videoCodecParameter,
 } from '@/utils/localLibrary'
 import { getNavMenus } from '@/router/i18n-menu'
@@ -294,7 +296,7 @@ describe('本地媒体库', () => {
     expect(screen.queryByRole('button', { name: '标为已看' })).toBeNull()
     expect(screen.queryByRole('button', { name: '标为未看' })).toBeNull()
     expect(screen.getByRole('button', { name: '收藏' })).toBeTruthy()
-    expect(container.querySelector('.ll-media-action-secondary--single')).not.toBeNull()
+    expect(container.querySelectorAll('.ll-media-action-icons .ll-cinema-icon-btn')).toHaveLength(1)
     await fireEvent.click(await screen.findByRole('button', { name: '继续播放' }))
     await waitFor(() =>
       expect(calls.get).toHaveBeenCalledWith('mediaserver/stream-info', {
@@ -2192,7 +2194,7 @@ describe('本地媒体库', () => {
     expect(screen.queryByRole('button', { name: '标为已看' })).toBeNull()
     expect(screen.queryByRole('button', { name: '标为未看' })).toBeNull()
     expect(screen.queryByText('观看状态')).toBeNull()
-    expect(container.querySelector('.ll-media-action-secondary--single')).not.toBeNull()
+    expect(container.querySelectorAll('.ll-media-action-icons .ll-cinema-icon-btn')).toHaveLength(1)
   })
 
   it('通过 MediaCapabilities 协商 GPU 硬件解码选定 fMP4 原画直通，展示硬解与帧率诊断并支持逐级降级', async () => {
@@ -2559,5 +2561,280 @@ describe('本地媒体库', () => {
     expect(await screen.findByText('返回不刷新电影')).toBeTruthy()
     expect(libraryCalls).toBe(2)
     expect(rootBrowseCalls).toBe(1)
+  })
+
+  it('setLocalLibraryVisible(false) 并发期间不会吞掉已挂载媒体服务器的菜单可见性', async () => {
+    let resolveClients!: (rows: { name: string; type: string }[]) => void
+    const pending = refreshLocalLibraryVisibility(() => new Promise(done => (resolveClients = done)))
+    setLocalLibraryVisible(false)
+    resolveClients([{ name: 'Emby-客厅', type: 'emby' }])
+    await pending
+    expect(hasLocalLibrary.value).toBe(false)
+    expect(hasMountedMediaServer.value).toBe(true)
+    expect(hasMediaLibrary.value).toBe(true)
+  })
+
+  it('仅配置外部媒体服务器时自动定向保留页签，KeepAlive 再次进入和仪表盘分库跳转都不落空', async () => {
+    const libraryServers: string[] = []
+    calls.get.mockImplementation((url: string, { params }: { params?: Record<string, unknown> } = {}) => {
+      if (url === 'mediaserver/clients') return [{ name: 'Emby-客厅', type: 'emby' }]
+      if (url === 'mediaserver/library') {
+        libraryServers.push(String(params?.server || ''))
+        return [
+          { id: 'lib-movies', name: '电影' },
+          { id: 'lib-tv', name: '剧集' },
+        ]
+      }
+      if (url === 'mediaserver/filters') return { item_types: ['Movie', 'Series'], genres: [], years: [] }
+      if (url === 'mediaserver/playing') {
+        return [
+          { id: 'resume-1', title: '仅带ID续播电影一', type: '电影', percent: 40 },
+          { id: 'resume-2', title: '仅带ID续播电影二', type: '电影', percent: 65 },
+        ]
+      }
+      if (url === 'mediaserver/browse') {
+        return {
+          items: [{ item_id: 'emby-m1', title: 'Emby 电影', item_type: 'Movie', year: 2025 }],
+          total_count: 1,
+          has_more: false,
+          next_start_index: 1,
+        }
+      }
+      return { items: [], total_count: 0, has_more: false }
+    })
+
+    const OtherPageStub = defineComponent({ template: '<div data-testid="other-page">其他页面</div>' })
+    const KeepAliveHost = defineComponent({
+      setup() {
+        const route = useRoute()
+        const cacheKey = computed(() => (route.query.item ? route.fullPath : route.path))
+        return { route, cacheKey }
+      },
+      template: `
+        <router-view v-slot="{ Component }">
+          <keep-alive :max="12">
+            <component :is="Component" :key="cacheKey" />
+          </keep-alive>
+        </router-view>
+      `,
+    })
+
+    const { router } = await renderWithProviders(KeepAliveHost, {
+      initialRoute: '/media-library/local?tab=playing',
+      initialState: { user: { userID: 9 } },
+      routes: [
+        { path: '/media-library/local', component: Library, meta: { keepAlive: true } },
+        { path: '/dashboard', component: OtherPageStub },
+      ],
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+
+    // 首次进入无本地库时保留 tab=playing 并直接切到 Emby-客厅，不请求空的 MoviePilot Local。
+    await waitFor(() => expect(router.currentRoute.value.query).toEqual({ tab: 'playing', server: 'Emby-客厅' }))
+    expect(await screen.findByText('仅带ID续播电影一')).toBeTruthy()
+    expect(await screen.findByText('仅带ID续播电影二')).toBeTruthy()
+    expect(libraryServers).not.toContain(LOCAL_SERVER)
+
+    // 离开后通过侧栏再次点击 /media-library/local（不带 server），KeepAlive 恢复后仍定向到 Emby-客厅。
+    await router.push('/dashboard')
+    expect(await screen.findByTestId('other-page')).toBeTruthy()
+    await router.push('/media-library/local')
+    await waitFor(() => expect(router.currentRoute.value.query.server).toBe('Emby-客厅'))
+    expect(libraryServers).not.toContain(LOCAL_SERVER)
+
+    // 从仪表盘媒体库卡片跳转到指定服务器与分库，自动回到浏览页签并加载对应分库。
+    await router.push('/dashboard')
+    await router.push('/media-library/local?server=Emby-客厅&library=lib-movies')
+    expect(await screen.findByText('Emby 电影')).toBeTruthy()
+  })
+
+  it('无 media_sources 但 can_play 为真的外部条目可点击播放，合集详情按海报网格展示子项', async () => {
+    const replace = vi.fn()
+    const popup = { location: { replace }, opener: window } as unknown as Window
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup)
+    calls.get.mockImplementation((url: string, { params }: { params?: Record<string, string> } = {}) => {
+      if (url === 'mediaserver/clients') return [{ name: '飞牛影视', type: 'trimemedia' }]
+      if (url === 'mediaserver/library') return [{ id: 'all', name: '全部' }]
+      if (url === 'mediaserver/detail' && params?.itemid === 'fn-1') {
+        return {
+          item_id: 'fn-1',
+          title: '飞牛直播影片',
+          item_type: 'Video',
+          can_play: true,
+          media_sources: [],
+        }
+      }
+      if (url === 'mediaserver/detail' && params?.itemid === 'box-1') {
+        return {
+          item_id: 'box-1',
+          title: '指环王合集',
+          item_type: 'BoxSet',
+        }
+      }
+      if (url === 'mediaserver/browse' && params?.parent_id === 'box-1') {
+        return {
+          items: [{ item_id: 'fn-1', title: '护戒使者', item_type: 'Movie', year: 2001 }],
+          total_count: 1,
+          has_more: false,
+        }
+      }
+      return { items: [], total_count: 0, has_more: false }
+    })
+
+    const { router } = await renderWithProviders(Library, {
+      initialRoute: '/media-library/local?server=飞牛影视&item=fn-1',
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+    const playBtn = await screen.findByRole('button', { name: '立即播放' })
+    expect(playBtn).not.toBeDisabled()
+    await fireEvent.click(playBtn)
+    expect(replace).toHaveBeenCalledWith(expect.stringContaining('/media-library/play?item=fn-1&server='))
+    openSpy.mockRestore()
+
+    await router.push('/media-library/local?server=飞牛影视&item=box-1')
+    expect(await screen.findByText('合集内容')).toBeTruthy()
+    expect(await screen.findByText('护戒使者')).toBeTruthy()
+    expect(screen.queryByText('剧集列表')).toBeNull()
+  })
+
+  it('外部服务器播放器独立关闭时返回对应服务器详情页，选集抽屉使用图片代理展示外站剧照', async () => {
+    calls.get.mockImplementation((url: string, { params }: { params?: Record<string, string> } = {}) => {
+      if (url === 'mediaserver/detail') {
+        return {
+          server: 'Emby-客厅',
+          item_id: params?.itemid,
+          item_type: 'Episode',
+          title: '远端第一集',
+          season_id: 's1',
+          media_sources: [{ id: 'orig', container: 'mp4' }],
+        }
+      }
+      if (url === 'mediaserver/browse') {
+        return {
+          items: [
+            {
+              item_id: 'e1',
+              title: '远端第一集',
+              item_type: 'Episode',
+              thumb: 'http://emby.local/Items/e1/Images/Primary',
+            },
+            {
+              item_id: 'e2',
+              title: '远端第二集',
+              item_type: 'Episode',
+              thumb: 'http://emby.local/Items/e2/Images/Primary',
+            },
+          ],
+        }
+      }
+      if (url === 'mediaserver/stream-info') {
+        return {
+          server: 'Emby-客厅',
+          content_url: '/api/v1/mediaserver/stream?server=Emby-%E5%AE%A2%E5%8E%85&itemid=e1',
+          media_source_id: 'orig',
+          play_session_id: 'ps-1',
+        }
+      }
+      throw new Error('Unexpected request: ' + url)
+    })
+
+    const { router } = await renderWithProviders(PlayerPage, {
+      initialRoute: { path: '/media-library/play', query: { item: 'e1', server: 'Emby-客厅', library: 'lib-tv' } },
+    })
+    await fireEvent.click(await screen.findByRole('button', { name: '选集' }))
+    const thumbImg = await screen.findByRole('img', { name: '远端第一集' })
+    expect(decodeURIComponent(thumbImg.getAttribute('src') || '')).toContain(
+      'http://emby.local/Items/e1/Images/Primary',
+    )
+
+    await fireEvent.click(screen.getByRole('button', { name: '关闭播放' }))
+    await waitFor(() => {
+      expect(router.currentRoute.value.path).toBe('/media-library/local')
+      expect(router.currentRoute.value.query).toEqual({
+        server: 'Emby-客厅',
+        library: 'lib-tv',
+        item: 'e1',
+      })
+    })
+  })
+
+  it('续播详情页展示内嵌进度时间码胶囊、从头播放与搜索资源极简圆钮，且 restart=1 忽略旧断点', async () => {
+    const replace = vi.fn()
+    const popup = { location: { replace }, opener: window } as unknown as Window
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup)
+    calls.get.mockImplementation((url: string, { params }: { params?: Record<string, string> } = {}) => {
+      if (url === 'mediaserver/clients') return [{ name: 'Emby-客厅', type: 'emby' }]
+      if (url === 'mediaserver/library') return [{ id: 'movies', name: '电影' }]
+      if (url === 'mediaserver/detail' && params?.itemid === 'm-resume') {
+        return {
+          item_id: 'm-resume',
+          item_type: 'Movie',
+          title: '星际穿越',
+          year: 2014,
+          tmdb_id: 157336,
+          played: false,
+          played_percentage: 25,
+          resume_position_ms: 1_200_000,
+          duration_ms: 4_800_000,
+          media_sources: [{ id: 'orig', container: 'mp4' }],
+        }
+      }
+      if (url === 'mediaserver/stream-info') {
+        return {
+          server: 'Emby-客厅',
+          content_url: '/api/v1/mediaserver/stream?server=Emby-%E5%AE%A2%E5%8E%85&itemid=m-resume',
+          media_source_id: 'orig',
+          play_session_id: 'ps-restart',
+          resume_position_ms: 1_200_000,
+          duration_ms: 4_800_000,
+        }
+      }
+      return { items: [], total_count: 0, has_more: false }
+    })
+
+    try {
+      const { container, router } = await renderWithProviders(Library, {
+        initialRoute: '/media-library/local?server=Emby-客厅&library=movies&item=m-resume',
+        initialState: { user: { superUser: false, userID: 8, permissions: { library: true, search: true } } },
+        routes: [
+          { path: '/media-library/local', component: Library },
+          { path: '/resource', component: { template: '<div data-testid="resource-page">资源页</div>' } },
+        ],
+        global: { stubs: { VScrollToTopBtn: true } },
+      })
+
+      expect(await screen.findByRole('heading', { name: '星际穿越' })).toBeTruthy()
+      const progressBar = container.querySelector('.ll-cinema-primary-pill__progress') as HTMLElement | null
+      expect(progressBar?.style.inlineSize).toBe('25%')
+      expect(screen.getByText('20:00')).toBeTruthy()
+
+      await fireEvent.click(screen.getByRole('button', { name: '从头播放' }))
+      expect(replace).toHaveBeenCalledWith(expect.stringContaining('restart=1'))
+
+      await fireEvent.click(screen.getByRole('button', { name: '搜索资源' }))
+      await waitFor(() => {
+        expect(router.currentRoute.value.path).toBe('/resource')
+        expect(router.currentRoute.value.query).toEqual(
+          expect.objectContaining({
+            media_source: 'themoviedb',
+            media_id: '157336',
+            title: '星际穿越',
+            year: '2014',
+            type: '电影',
+          }),
+        )
+      })
+    } finally {
+      openSpy.mockRestore()
+    }
+
+    const { container: playerContainer } = await renderWithProviders(PlayerPage, {
+      initialRoute: { path: '/media-library/play', query: { item: 'm-resume', server: 'Emby-客厅', restart: '1' } },
+    })
+    const video = playerContainer.querySelector('video')!
+    await waitFor(() => expect(video.src).toContain('itemid=m-resume'))
+    video.currentTime = 0
+    await fireEvent.loadedMetadata(video)
+    expect(video.currentTime).toBe(0)
   })
 })

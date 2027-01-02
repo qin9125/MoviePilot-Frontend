@@ -7,7 +7,7 @@ import { nativePanelId } from '@/native/panel'
 import type { NativePanelEntry, NativePanelSource } from '@/native/registry'
 import { getNavMenus, getSettingTabs } from '@/router/i18n-menu'
 import { useGlobalSettingsStore, useUserStore } from '@/stores'
-import { hasLocalLibrary } from '@/utils/localLibrary'
+import { hasMediaLibrary } from '@/utils/localLibrary'
 import { canUseNativeMediaPlayback } from '@/utils/mediaPlayback'
 import { isMusicEnabled } from '@/utils/musicFeature'
 import {
@@ -249,7 +249,7 @@ export function useGlobalSearch(options: { onClose: () => void }) {
         title: t('dialog.searchBar.filmTV'),
         description: t('dialog.searchBar.filmTVDescription'),
       },
-      ...(hasLibraryPermission.value && (hasLocalLibrary.value || canUseNativeMediaPlayback())
+      ...(hasLibraryPermission.value && (hasMediaLibrary.value || canUseNativeMediaPlayback())
         ? [
             {
               type: 'library' as const,

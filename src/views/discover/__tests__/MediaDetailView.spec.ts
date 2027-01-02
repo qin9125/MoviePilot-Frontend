@@ -553,11 +553,16 @@ describe('MediaDetailView detail and actions', () => {
         permissions: { discovery: true, library, search, subscribe },
       })
       const actions = container.querySelector('.media-actions')!
-      expect(Array.from(actions.querySelectorAll('.media-action-button'), item => item.textContent?.trim())).toEqual(
-        labels,
-      )
-      expect(actions.firstElementChild).toHaveClass('media-action-button--primary')
-      expect(actions.classList.contains('media-actions--wide-first')).toBe(labels.length % 2 === 1)
+      const buttons = Array.from(actions.querySelectorAll<HTMLButtonElement>('.media-action-button'))
+      expect(buttons.map(item => (item.getAttribute('aria-label') || item.textContent || '').trim())).toEqual(labels)
+      expect(buttons[0]).toHaveClass('media-action-button--primary')
+      const iconRow = actions.querySelector('.media-action-icons')
+      if (labels.length > 1) {
+        expect(iconRow).not.toBeNull()
+        expect(iconRow?.querySelectorAll('.media-action-icon')).toHaveLength(labels.length - 1)
+      } else {
+        expect(iconRow).toBeNull()
+      }
     },
   )
 
@@ -884,9 +889,7 @@ describe('MediaDetailView detail and actions', () => {
         expect(params.get('server')).toBe('MoviePilot Local')
         return apiJson({ 1: { 1: 'local-ep-1' } })
       }),
-      tmdbSeasonEpisodesHandler(9309, 1, [
-        createTmdbEpisode({ episode_number: 1, name: '魔法石', season_number: 1 }),
-      ]),
+      tmdbSeasonEpisodesHandler(9309, 1, [createTmdbEpisode({ episode_number: 1, name: '魔法石', season_number: 1 })]),
     )
     await renderDetail({
       media,

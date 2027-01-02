@@ -154,7 +154,7 @@ describe('媒体库全局搜索结果', () => {
     await waitFor(() => expect(adapter.read('媒体库')).toBeUndefined())
   })
 
-  it('纯 Web 直接展示本地媒体卡片且不渲染独立搜索框或选集弹窗，点击后进入详情页', async () => {
+  it('纯 Web 展示本地与外部媒体服务器统一卡片，点击按来源进入对应服务器详情页', async () => {
     nativeLayout.setActive(false)
     delete window.MoviePilotNative
     const user = userEvent.setup()
@@ -195,18 +195,23 @@ describe('媒体库全局搜索结果', () => {
     const movie = await screen.findByRole('button', { name: '山河' })
     expect(mocks.get).toHaveBeenCalledWith(
       'mediaserver/search',
-      expect.objectContaining({ params: expect.objectContaining({ server: 'MoviePilot Local' }) }),
+      expect.objectContaining({ params: { keyword: '山', type: ['电影', '电视剧', '音乐'], limit: 40 } }),
     )
-    expect(screen.queryByText('晴天')).toBeNull()
     expect(movie.querySelector('img')?.getAttribute('src')).toContain('mediaserver/chapter-image?')
+    const remoteSeries = await screen.findByRole('button', { name: '星际穿越' })
+    expect(decodeURIComponent(remoteSeries.querySelector('img')?.getAttribute('src') || '')).toContain(
+      'poster/series-1',
+    )
 
     await user.click(movie)
     await waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/media-library/local?item=film'))
 
     await router.push('/media-library/search?query=山')
-    const series = await screen.findByRole('button', { name: '繁花' })
-    await user.click(series)
-    await waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/media-library/local?item=drama'))
+    await user.click(await screen.findByRole('button', { name: '星际穿越' }))
+    await waitFor(() => {
+      expect(router.currentRoute.value.path).toBe('/media-library/local')
+      expect(router.currentRoute.value.query).toEqual({ item: 'series-1', server: 'Emby-客厅' })
+    })
     expect(mocks.get).not.toHaveBeenCalledWith('mediaserver/episodes', expect.anything())
 
     await router.push('/media-library/search?query=山')

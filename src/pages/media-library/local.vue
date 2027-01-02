@@ -23,18 +23,22 @@ import { useNativePageHeader } from '@/native/page'
 import { getLocalLibraryTabs } from '@/router/i18n-menu'
 import { useUserStore } from '@/stores'
 import { getProxyImageUrl } from '@/utils/imageUtils'
+import { buildUserPermissionContext, hasFeaturePermission, PERMISSION_FEATURE } from '@/utils/permission'
 import {
   defaultLocalSource,
+  filterAvailableMediaServerClients,
   formatEpisodeCode,
   formatMediaServerName,
   formatVideoResolution,
   formatVideoResolutionTier,
+  hasLocalLibrary,
   isDirectStreamSource,
   localScanTitle,
   localSourceChoices,
   resolveBaseMediaSource,
   resolveOptimalLocalSource,
   setLocalLibraryVisible,
+  setMountedMediaServerVisible,
   LOCAL_SERVER,
   librarySelection,
   localResource,
@@ -92,6 +96,7 @@ interface MediaPerson {
 
 /** 媒体库列表、收藏、季集与详情的完整条目结构。 */
 interface Item extends LocalLibraryCardItem {
+  id?: string | number
   original_title?: string
   server_type?: string
   media_type?: string
@@ -106,6 +111,7 @@ interface Item extends LocalLibraryCardItem {
   season_id?: string
   season_name?: string
   favorite?: boolean
+  can_play?: boolean
   resume_position_ms?: number
   imdb_id?: string
   tmdb_id?: string
@@ -150,6 +156,10 @@ const { appMode } = usePWA()
 const base = '/media-library/local'
 const userStore = useUserStore()
 const userID = userStore.userID
+const userPermissions = computed(() => buildUserPermissionContext(userStore.superUser, userStore.permissions))
+const canSearchResource = computed(() =>
+  hasFeaturePermission(userPermissions.value, PERMISSION_FEATURE.SEARCH_RESOURCE, 'search'),
+)
 const isGlassTheme = computed(() => theme.name.value === 'glass')
 const isDetailView = computed(() => Boolean(route.query.item))
 const showDesktopBackButton = computed(() => !appMode.value && !nativeChromeActive.value)
@@ -208,32 +218,64 @@ interface ServerChoice {
 }
 
 const serverChoices = ref<ServerChoice[]>([])
+const serverChoicesLoaded = ref(false)
+let serverChoicesSeq = 0
+let pendingServerChoices: Promise<ServerChoice[]> | null = null
 
 /** 顶栏下拉标签显示的当前来源名称。 */
 const serverTitle = computed(() => (isLocalScope.value ? t('localLibrary.sourceLocalFull') : activeServer.value))
 
-/** 读取已启用的媒体服务器，供顶栏下拉切换来源。 */
-async function loadServerChoices() {
-  try {
-    const clients = await listMediaServerClients()
-    const local = clients.filter(client => client.type === 'local')
-    const others = clients.filter(client => client.type !== 'local')
-    serverChoices.value = [
-      ...local.map(() => ({ title: t('localLibrary.sourceLocalFull'), value: LOCAL_SERVER })),
-      ...others.map(client => ({ title: client.name, value: client.name })),
-    ]
-    // 没有内置本地库时默认进入第一个可用媒体服务器，避免停留在空来源上。
-    if (!local.length && !route.query.server && others.length) {
-      void router.replace({ path: base, query: { server: others[0].name } })
-    }
-  } catch {
-    // 服务器列表读取失败时保留空菜单，不影响当前浏览。
+/** 当默认本地来源不可用或当前来源已被移除时，保留当前页签并切换到首个可用媒体服务器。 */
+function redirectToAvailableServerIfNeeded(choices = serverChoices.value): boolean {
+  if (route.path !== base || route.query.item || !choices.length) return false
+  if (choices.some(option => option.value === activeServer.value)) return false
+  const target = choices[0].value
+  const nextQuery: Record<string, string> = {}
+  for (const [key, raw] of Object.entries(route.query)) {
+    if (key === 'server' || key === 'library') continue
+    if (typeof raw === 'string' && raw) nextQuery[key] = raw
   }
+  if (target !== LOCAL_SERVER) nextQuery.server = target
+  void router.replace({ path: base, query: nextQuery })
+  return true
 }
 
-/** 切换顶栏来源：只保留服务器参数，具体媒体库由页内分库筛选再选。 */
+/** 读取已启用的媒体服务器，供顶栏下拉切换来源并同步全局导航状态。 */
+async function loadServerChoices(force = false): Promise<ServerChoice[]> {
+  if (!force && pendingServerChoices) return pendingServerChoices
+  const req = ++serverChoicesSeq
+  const task = (async () => {
+    try {
+      const raw = await listMediaServerClients()
+      if (req !== serverChoicesSeq || !Array.isArray(raw)) return serverChoices.value
+      const clients = filterAvailableMediaServerClients(raw)
+      const local = clients.filter(client => client.name === LOCAL_SERVER && client.type.toLowerCase() === 'local')
+      const others = clients.filter(client => client.name !== LOCAL_SERVER || client.type.toLowerCase() !== 'local')
+      setLocalLibraryVisible(local.length > 0)
+      setMountedMediaServerVisible(others.length > 0)
+      const choices: ServerChoice[] = [
+        ...local.map(() => ({ title: t('localLibrary.sourceLocalFull'), value: LOCAL_SERVER })),
+        ...others.map(client => ({ title: client.name, value: client.name })),
+      ]
+      serverChoices.value = choices
+      serverChoicesLoaded.value = true
+      redirectToAvailableServerIfNeeded(choices)
+      return choices
+    } catch {
+      // 服务器列表读取失败时保留现有菜单，不影响当前浏览。
+      return serverChoices.value
+    } finally {
+      if (req === serverChoicesSeq) pendingServerChoices = null
+    }
+  })()
+  pendingServerChoices = task
+  return task
+}
+
+/** 切换顶栏来源：切回浏览视图并清除跨服务器分库参数，具体分库由页内筛选再选。 */
 function selectServer(server: string | number | null) {
   const value = String(server ?? '')
+  if (shelf.value !== 'browse') shelf.value = 'browse'
   void router.replace({ path: base, query: value && value !== LOCAL_SERVER ? { server: value } : {} })
 }
 
@@ -512,6 +554,7 @@ const currentItem = computed(() => detail.value || parent.value)
 const isSeriesView = computed(() => parent.value?.item_type === 'Series')
 const isSeasonView = computed(() => parent.value?.item_type === 'Season')
 const isAlbumView = computed(() => parent.value?.item_type === 'MusicAlbum')
+const isCollectionView = computed(() => parent.value?.item_type === 'BoxSet')
 const isAudioDetail = computed(() => detail.value?.item_type === 'Audio')
 /** 音乐专辑与单曲详情无观看语义，隐藏标记已看/未看按钮及观看状态规格项。 */
 const isMusicDetail = computed(
@@ -791,6 +834,84 @@ const detailProgressPercent = computed(() => {
 const hasDetailResumeProgress = computed(() =>
   Boolean(detail.value && !detail.value.played && detailProgressPercent.value >= 1),
 )
+
+/** 详情页主播放按钮对应的目标条目（影片/单集本身，或剧集/季/专辑的下一可播项）。 */
+const primaryPlayTarget = computed(() => detail.value || nextPlayableItem.value)
+
+/** 将毫秒续播位置格式化为 App 风格的等宽时间码（MM:SS 或 HH:MM:SS）。 */
+function formatResumeTimecode(ms?: number): string {
+  if (!ms || ms < 1000) return ''
+  const totalSec = Math.floor(ms / 1000)
+  const h = Math.floor(totalSec / 3600)
+  const m = Math.floor((totalSec % 3600) / 60)
+  const s = totalSec % 60
+  const mm = String(m).padStart(2, '0')
+  const ss = String(s).padStart(2, '0')
+  return h > 0 ? `${String(h).padStart(2, '0')}:${mm}:${ss}` : `${mm}:${ss}`
+}
+
+/** 详情主播放胶囊内的续播进度占比（0-100），用于内嵌进度条填充。 */
+const primaryPlayProgress = computed(() => {
+  const target = primaryPlayTarget.value
+  if (!target || target.played || target.item_type === 'Audio') return 0
+  const pct = target.played_percentage ?? target.percent ?? 0
+  if (pct >= 1 && pct < 99.5) return Math.min(100, Math.round(pct))
+  if (target.resume_position_ms && target.duration_ms && target.duration_ms > 0) {
+    const computedPct = (target.resume_position_ms / target.duration_ms) * 100
+    if (computedPct >= 1 && computedPct < 99.5) return Math.min(100, Math.round(computedPct))
+  }
+  return 0
+})
+
+/** 详情主播放胶囊尾部展示的续播时间码。 */
+const primaryPlayTimecode = computed(() => {
+  const target = primaryPlayTarget.value
+  if (!target || target.played || target.item_type === 'Audio') return ''
+  if (target.resume_position_ms && target.resume_position_ms > 5000) {
+    return formatResumeTimecode(target.resume_position_ms)
+  }
+  if (primaryPlayProgress.value > 0 && target.duration_ms && target.duration_ms > 0) {
+    return formatResumeTimecode(Math.round((target.duration_ms * primaryPlayProgress.value) / 100))
+  }
+  return ''
+})
+
+/** 是否展示「从头播放」极简圆钮（对齐 App NativeMediaServerDetailPage）。 */
+const showRestartAction = computed(() => {
+  const target = primaryPlayTarget.value
+  if (!target || target.item_type === 'Audio' || isMusicDetail.value) return false
+  return !target.played && (primaryPlayProgress.value > 0 || (target.resume_position_ms ?? 0) > 5000)
+})
+
+/** 是否展示详情页「搜索资源」极简圆钮（需具备资源搜索权限且为影视条目）。 */
+const showDetailSearchAction = computed(
+  () => canSearchResource.value && !isMusicDetail.value && !isCollectionView.value && Boolean(currentItem.value),
+)
+
+/** 在资源搜索页检索当前影视条目的站点资源（优先带 TMDB/豆瓣标识，缺失时按片名检索）。 */
+function openDetailResourceSearch() {
+  const target = currentItem.value
+  if (!target) return
+  const isTv = target.item_type === 'Series' || target.item_type === 'Season' || target.item_type === 'Episode'
+  const searchTitle = (isTv && detailSeriesName.value ? detailSeriesName.value : target.title) || ''
+  const mediaSource = target.tmdb_id ? 'themoviedb' : target.douban_id ? 'douban' : undefined
+  const mediaId = target.tmdb_id || target.douban_id || undefined
+  const query: Record<string, string> = {
+    type: isTv ? '电视剧' : '电影',
+    area: 'title',
+    result_type: 'torrent',
+  }
+  if (mediaSource && mediaId) {
+    query.media_source = mediaSource
+    query.media_id = String(mediaId)
+    if (searchTitle) query.title = searchTitle
+  } else if (searchTitle) {
+    query.keyword = searchTitle
+  }
+  if (target.year) query.year = String(target.year)
+  if (isTv && typeof target.season_number === 'number') query.season = String(target.season_number)
+  void router.push({ path: '/resource', query })
+}
 
 /** 详情页媒体信息卡片的结构化技术规格网格项（避免与封装格式、文件大小、顶部时长重复展示）。 */
 const mediaSpecGridItems = computed(() => {
@@ -1239,12 +1360,13 @@ function playInMiniAudio(track: LocalLibraryCardItem, queueSource?: LocalLibrary
 }
 
 /** 在新窗口打开独立全屏影院播放器（影视）；移动端在当前标签页打开，被浏览器拦截时也回退当前窗口。 */
-function launchPlayerWindow(itemId: string, sourceId?: string) {
+function launchPlayerWindow(itemId: string, sourceId?: string, options?: { restart?: boolean }) {
   pauseGlobalAudioPlayer()
   const query: Record<string, string> = { item: itemId }
   if (sourceId) query.source = sourceId
   if (selected.value) query.library = selected.value
   if (!isLocalScope.value) query.server = activeServer.value
+  if (options?.restart) query.restart = '1'
   const resolved = router.resolve({ path: '/media-library/play', query })
   // 手机上另开标签页会让返回手势落到独立标签页，浏览记录也无法回到来源页，改为站内跳转。
   if (typeof window !== 'undefined' && !isMobilePlatform()) {
@@ -1260,13 +1382,13 @@ function launchPlayerWindow(itemId: string, sourceId?: string) {
 }
 
 /** 统一分发播放动作：音频交由页内迷你播放组件，影视交由独立影院播放器窗口。 */
-function playMediaItem(item: Item, sourceId?: string) {
+function playMediaItem(item: Item, sourceId?: string, options?: { restart?: boolean }) {
   if (item.item_type === 'Audio') {
     const queue = isAlbumView.value ? items.value.filter(row => row.item_type === 'Audio') : [item]
     playInMiniAudio(item, queue, parent.value?.poster || item.poster)
     return
   }
-  launchPlayerWindow(item.item_id, sourceId)
+  launchPlayerWindow(item.item_id, sourceId, options)
 }
 
 /** 切换目录文件夹并重置次级筛选。 */
@@ -1278,7 +1400,7 @@ function selectFolder(folderId: string | undefined) {
   genre.value = ''
   yearFilter.value = ''
   activeIndexLetter.value = ''
-  if (isLocalScope.value) librarySelection(userID, LOCAL_SERVER, normalized)
+  librarySelection(userID, activeServer.value, normalized)
   void router.replace({ path: base, query: scopeQuery(normalized ? { library: normalized } : {}) })
 }
 
@@ -1532,11 +1654,22 @@ function hasScroll() {
   return contentHeight - viewportHeight > 2
 }
 
+/** 兼容仅返回 id 的继续观看或旧版接口条目，确保每张卡片都有稳定的 item_id。 */
+function normalizeShelfRows(rows: Item[] | null | undefined): Item[] {
+  const normalized: Item[] = []
+  for (const row of rows ?? []) {
+    const itemId = String(row.item_id ?? row.id ?? '').trim()
+    if (!itemId) continue
+    normalized.push(row.item_id === itemId ? row : { ...row, item_id: itemId })
+  }
+  return normalized
+}
+
 /** 追加新卡片。重复条目只影响展示，服务端分页仍继续使用原始偏移。 */
 function appendPosters(rows: Item[]) {
   let added = 0
   for (const row of rows) {
-    if (windowIds.has(row.item_id)) continue
+    if (!row.item_id || windowIds.has(row.item_id)) continue
     windowIds.add(row.item_id)
     items.value.push(row)
     added++
@@ -1565,7 +1698,9 @@ async function fetchRootPage(id: number): Promise<boolean> {
       params: { server, count: shelf.value === 'playing' ? 100 : pageSize, page: next + 1 },
     })
     if (sequence !== id) return false
-    const visibleRows = shelf.value === 'playing' ? (rows ?? []).filter(item => !isMusicPlayItem(item)) : (rows ?? [])
+    const normalizedRows = normalizeShelfRows(rows)
+    const visibleRows =
+      shelf.value === 'playing' ? normalizedRows.filter(item => !isMusicPlayItem(item)) : normalizedRows
     const added = appendPosters(visibleRows)
     totalCount.value = items.value.length
     next++
@@ -1587,8 +1722,8 @@ async function fetchRootPage(id: number): Promise<boolean> {
       genre: parent.value ? undefined : genre.value || undefined,
       year: parent.value ? undefined : yearFilter.value || undefined,
       keyword: parent.value ? undefined : keyword.value || undefined,
-      sort_by: sort.value,
-      sort_order: sort.value === 'name' ? 'asc' : 'desc',
+      sort_by: parent.value ? undefined : sort.value,
+      sort_order: parent.value ? undefined : sort.value === 'name' ? 'asc' : 'desc',
       played_filter: parent.value ? undefined : played.value || undefined,
     },
   })
@@ -1680,6 +1815,36 @@ async function load(append = false, startOffset = 0, move = false) {
     const itemid = String(route.query.item || '')
 
     if (!append && !move) {
+      if (!itemid && !route.query.server) {
+        if (redirectToAvailableServerIfNeeded()) return
+        if (!hasLocalLibrary.value && !serverChoicesLoaded.value) {
+          const choices = await loadServerChoices()
+          if (sequence !== id) return
+          if (choices.length > 0 && !choices.some(option => option.value === LOCAL_SERVER)) return
+        }
+      }
+      const serverChanged = Boolean(loadedServer && loadedServer !== server)
+      if (serverChanged) {
+        selected.value = ''
+        folders.value = []
+        filterOptions.value = {}
+        itemType.value = ''
+        genre.value = ''
+        yearFilter.value = ''
+        played.value = ''
+        search.value = ''
+        keyword.value = ''
+        searchOpen.value = false
+        activeIndexLetter.value = ''
+        if (!isLocalScope.value) {
+          scanRequestSeq++
+          clearTimeout(scanPollTimer)
+          scanStatus.value = undefined
+        } else if (userStore.superUser && !itemid) {
+          scanBannerDismissed.value = true
+          void fetchScanStatus(false)
+        }
+      }
       loadedFullPath = route.fullPath
       loadedItemId = itemid
       loadedServer = server
@@ -1690,7 +1855,7 @@ async function load(append = false, startOffset = 0, move = false) {
       if (sequence !== id) return
       folders.value = rows ?? []
       if (isLocalScope.value) setLocalLibraryVisible(folders.value.length > 0)
-      if (!folders.value.length) {
+      if (!folders.value.length && !itemid) {
         scanRequestSeq++
         clearTimeout(scanPollTimer)
         scanStatus.value = undefined
@@ -1698,13 +1863,7 @@ async function load(append = false, startOffset = 0, move = false) {
         return
       }
       const explicit = typeof route.query.library === 'string'
-      const folder = explicit
-        ? String(route.query.library)
-        : itemid
-          ? ''
-          : isLocalScope.value
-            ? librarySelection(userID, LOCAL_SERVER)
-            : ''
+      const folder = explicit ? String(route.query.library) : itemid ? '' : librarySelection(userID, server)
       const nextFolder = folder && folders.value.some(row => row.id === folder) ? folder : ''
       if (nextFolder !== selected.value) filterOptions.value = {}
       selected.value = nextFolder
@@ -1712,10 +1871,9 @@ async function load(append = false, startOffset = 0, move = false) {
         loadedBrowseLibrary = nextFolder
         loadedBrowseTab = shelf.value
       }
-      if (isLocalScope.value && explicit && (!folder || selected.value))
-        librarySelection(userID, LOCAL_SERVER, selected.value)
+      if (explicit && (!folder || selected.value)) librarySelection(userID, server, selected.value)
       // 普通成员无法读取管理任务。仅在第一次建库尚无快照时重查本人可见的目录。
-      if (indexing.value && !scanScanning.value && isPageActive.value) {
+      if (isLocalScope.value && indexing.value && !scanScanning.value && isPageActive.value) {
         indexRetry = setTimeout(() => {
           if (id === sequence && isPageActive.value && !scanScanning.value) void load()
         }, 4000)
@@ -1731,7 +1889,8 @@ async function load(append = false, startOffset = 0, move = false) {
       if (itemid) {
         const item = await api.get<Item>('mediaserver/detail', { params: { server, itemid } })
         if (sequence !== id) return
-        if (['Movie', 'Episode', 'Audio'].includes(item.item_type)) {
+        const isContainerType = ['Series', 'Season', 'MusicAlbum', 'BoxSet', 'MusicArtist'].includes(item.item_type)
+        if (['Movie', 'Episode', 'Audio', 'Video'].includes(item.item_type) || (item.can_play && !isContainerType)) {
           const initialSource = defaultLocalSource(item.media_sources)
           source.value = initialSource
           detail.value = item
@@ -1846,7 +2005,7 @@ async function refreshPlayingShelfInPlace(revision: number) {
     })
     if (sequence !== revision || userStore.userID !== userID || activeServer.value !== server) return
     if (route.query.item || shelf.value !== 'playing') return
-    const visibleRows = (rows ?? []).filter(item => !isMusicPlayItem(item))
+    const visibleRows = normalizeShelfRows(rows).filter(item => !isMusicPlayItem(item))
     const nextIds = new Set<string>()
     const deduped: Item[] = []
     for (const row of visibleRows) {
@@ -2023,8 +2182,6 @@ async function reconcileContainerPlayedState(row: Item, server: string, revision
           start_index: 0,
           limit: Math.max(pageSize, items.value.length),
           parent_id: row.item_id,
-          sort_by: sort.value,
-          sort_order: sort.value === 'name' ? 'asc' : 'desc',
         },
         feedback: 'silent',
       })
@@ -2238,6 +2395,15 @@ watch(
   () => route.fullPath,
   fullPath => {
     void nextTick(() => {
+      if (
+        typeof route.query.library === 'string' &&
+        !route.query.tab &&
+        !route.query.item &&
+        shelf.value !== 'browse'
+      ) {
+        shelf.value = 'browse'
+        return
+      }
       syncRouteLoad(fullPath)
     })
   },
@@ -2247,8 +2413,8 @@ onMounted(() => {
   if (typeof window !== 'undefined') {
     window.addEventListener('resize', syncAllStripEdges)
   }
-  if (route.path === base) void loadServerChoices()
-  if (userStore.superUser && route.path === base && !route.query.item) {
+  if (route.path === base && !serverChoicesLoaded.value) void loadServerChoices()
+  if (userStore.superUser && route.path === base && !route.query.item && isLocalScope.value) {
     scanBannerDismissed.value = true
     void fetchScanStatus(false)
   }
@@ -2264,8 +2430,12 @@ onActivated(() => {
   })
   // KeepAlive 首次挂载会紧随 onMounted 触发 activated，初始加载已由 setup/onMounted 完成。
   if (!hasBeenDeactivated) return
-  if (route.path === base && !serverChoices.value.length) void loadServerChoices()
-  if (userStore.superUser && route.path === base && !route.query.item) {
+  if (route.path === base) {
+    const redirected = redirectToAvailableServerIfNeeded()
+    void loadServerChoices(true)
+    if (redirected) return
+  }
+  if (userStore.superUser && route.path === base && !route.query.item && isLocalScope.value) {
     void fetchScanStatus(true)
   }
   const queryTab = route.query.tab
@@ -2275,6 +2445,10 @@ onActivated(() => {
     queryTab !== shelf.value
   ) {
     shelf.value = queryTab
+    return
+  }
+  if (typeof route.query.library === 'string' && !queryTab && !route.query.item && shelf.value !== 'browse') {
+    shelf.value = 'browse'
     return
   }
   const reloaded = syncRouteLoad(route.fullPath)
@@ -2872,66 +3046,103 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="ll-media-actions">
-              <VBtn
+              <button
                 v-if="detail"
-                class="ll-media-action-btn ll-media-action-btn--primary"
-                color="primary"
-                variant="flat"
-                rounded="pill"
-                :disabled="!isAudioDetail && !source"
+                type="button"
+                class="ll-cinema-primary-pill"
+                :disabled="!isAudioDetail && !source && !detail.can_play"
                 @click="playMediaItem(detail, source)"
               >
-                <template #prepend>
+                <span
+                  v-if="primaryPlayProgress > 0"
+                  class="ll-cinema-primary-pill__progress"
+                  :style="{ inlineSize: `${primaryPlayProgress}%` }"
+                  aria-hidden="true"
+                />
+                <span class="ll-cinema-primary-pill__content">
                   <VIcon
                     :icon="
                       isAudioDetail && isActiveAudioTrack(detail.item_id) && audioPlaying ? 'mdi-pause' : 'mdi-play'
                     "
+                    size="18"
                   />
-                </template>
-                {{ hasDetailResumeProgress ? t('localLibrary.resumePlay') : t('localLibrary.play') }}
-              </VBtn>
-              <VBtn
+                  <span>{{ hasDetailResumeProgress ? t('localLibrary.resumePlay') : t('localLibrary.play') }}</span>
+                  <span v-if="primaryPlayTimecode" class="ll-cinema-primary-pill__sep" aria-hidden="true">·</span>
+                  <span v-if="primaryPlayTimecode" class="ll-cinema-primary-pill__time num">
+                    {{ primaryPlayTimecode }}
+                  </span>
+                </span>
+              </button>
+              <button
                 v-else-if="nextPlayableItem"
-                class="ll-media-action-btn ll-media-action-btn--primary"
-                color="primary"
-                variant="flat"
-                rounded="pill"
+                type="button"
+                class="ll-cinema-primary-pill"
                 @click="playMediaItem(nextPlayableItem)"
               >
-                <template #prepend>
-                  <VIcon icon="mdi-play" />
-                </template>
-                {{ formatHeroPlayLabel(nextPlayableItem) }}
-              </VBtn>
+                <span
+                  v-if="primaryPlayProgress > 0"
+                  class="ll-cinema-primary-pill__progress"
+                  :style="{ inlineSize: `${primaryPlayProgress}%` }"
+                  aria-hidden="true"
+                />
+                <span class="ll-cinema-primary-pill__content">
+                  <VIcon icon="mdi-play" size="18" />
+                  <span>{{ formatHeroPlayLabel(nextPlayableItem) }}</span>
+                  <span v-if="primaryPlayTimecode" class="ll-cinema-primary-pill__sep" aria-hidden="true">·</span>
+                  <span v-if="primaryPlayTimecode" class="ll-cinema-primary-pill__time num">
+                    {{ primaryPlayTimecode }}
+                  </span>
+                </span>
+              </button>
 
-              <div class="ll-media-action-secondary" :class="{ 'll-media-action-secondary--single': isMusicDetail }">
-                <VBtn
-                  class="ll-media-action-btn"
-                  :disabled="writing"
-                  :color="currentItem.favorite ? 'error' : 'warning'"
-                  variant="tonal"
-                  rounded="pill"
-                  @click="toggle('favorite')"
+              <div class="ll-media-action-icons">
+                <button
+                  v-if="showRestartAction && primaryPlayTarget"
+                  type="button"
+                  class="ll-cinema-icon-btn"
+                  :aria-label="t('localLibrary.player.playFromStart')"
+                  @click="playMediaItem(primaryPlayTarget, detail ? source : undefined, { restart: true })"
                 >
-                  <template #prepend>
-                    <VIcon :icon="currentItem.favorite ? 'mdi-heart' : 'mdi-heart-outline'" />
-                  </template>
-                  {{ currentItem.favorite ? t('localLibrary.unfavorite') : t('localLibrary.favorite') }}
-                </VBtn>
-                <VBtn
-                  v-if="!isMusicDetail"
-                  class="ll-media-action-btn"
+                  <VIcon icon="mdi-restart" size="21" />
+                  <VTooltip activator="parent" location="bottom">{{ t('localLibrary.player.playFromStart') }}</VTooltip>
+                </button>
+                <button
+                  v-if="!isMusicDetail && !isCollectionView"
+                  type="button"
+                  class="ll-cinema-icon-btn"
+                  :class="{ 'is-played': currentItem.played }"
                   :disabled="writing"
-                  :color="currentItem.played ? 'success' : 'info'"
-                  variant="tonal"
-                  rounded="pill"
+                  :aria-label="currentItem.played ? t('localLibrary.markNew') : t('localLibrary.markPlayed')"
                   @click="toggle('played')"
                 >
-                  <template #prepend>
-                    <VIcon :icon="currentItem.played ? 'mdi-check-circle' : 'mdi-check-circle-outline'" />
-                  </template>
-                  {{ currentItem.played ? t('localLibrary.markNew') : t('localLibrary.markPlayed') }}
-                </VBtn>
+                  <VIcon :icon="currentItem.played ? 'mdi-check-circle' : 'mdi-check-circle-outline'" size="21" />
+                  <VTooltip activator="parent" location="bottom">
+                    {{ currentItem.played ? t('localLibrary.markNew') : t('localLibrary.markPlayed') }}
+                  </VTooltip>
+                </button>
+                <button
+                  type="button"
+                  class="ll-cinema-icon-btn"
+                  :class="{ 'is-favorite': currentItem.favorite }"
+                  :disabled="writing"
+                  :aria-label="currentItem.favorite ? t('localLibrary.unfavorite') : t('localLibrary.favorite')"
+                  @click="toggle('favorite')"
+                >
+                  <VIcon :icon="currentItem.favorite ? 'mdi-heart' : 'mdi-heart-outline'" size="21" />
+                  <VTooltip activator="parent" location="bottom">
+                    {{ currentItem.favorite ? t('localLibrary.unfavorite') : t('localLibrary.favorite') }}
+                  </VTooltip>
+                </button>
+                <button
+                  v-if="showDetailSearchAction"
+                  type="button"
+                  class="ll-cinema-icon-btn"
+                  :aria-label="t('media.actions.searchResource')"
+                  @click="openDetailResourceSearch"
+                >
+                  <VIcon icon="mdi-magnify" size="21" />
+                  <VTooltip activator="parent" location="bottom">{{ t('media.actions.searchResource') }}</VTooltip>
+                </button>
               </div>
             </div>
           </div>
@@ -3328,7 +3539,9 @@ onBeforeUnmount(() => {
                       class="ll-track-row__playing-icon"
                     />
                     <span v-else>{{
-                      track.track_number ?? (detailChildPage - 1) * DETAIL_LIST_PAGE_SIZE + index + 1
+                      track.track_number ??
+                      track.episode_number ??
+                      (detailChildPage - 1) * DETAIL_LIST_PAGE_SIZE + index + 1
                     }}</span>
                   </div>
 
@@ -3355,6 +3568,30 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
               </VCard>
+            </section>
+
+            <!-- 合集视图：2:3 海报网格展示合集内影片或剧集，对齐 App 合集详情页 -->
+            <section v-else-if="isCollectionView" class="ll-section mb-6">
+              <div class="ll-section-header">
+                <div class="ll-section-header__left">
+                  <h2 class="ll-section-title">{{ t('localLibrary.collectionItemsTitle') }}</h2>
+                  <span v-if="totalCount && totalCount > 0" class="ll-section-count num">
+                    {{ t('localLibrary.itemCount', { count: totalCount }) }}
+                  </span>
+                </div>
+              </div>
+
+              <div v-if="items.length > 0" class="ll-poster-grid" :style="posterGridStyle">
+                <LocalLibraryCard
+                  v-for="entry in items"
+                  :key="entry.item_id"
+                  :item="entry"
+                  variant="poster"
+                  :server="activeServer"
+                  @open="(card, width) => openItem(card, false, width)"
+                  @play="playMediaItem(entry)"
+                />
+              </div>
             </section>
 
             <!-- 分季视图：横向滚动单集列表 + 左右顶点浮动翻页箭头 -->
@@ -4332,12 +4569,11 @@ onBeforeUnmount(() => {
 }
 
 .ll-media-actions {
-  --media-action-gap: 0.5rem;
-
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--media-action-gap);
-  inline-size: min(100%, 24rem);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.625rem;
+  inline-size: min(100%, 22rem);
   margin-block-start: 1.25rem;
 }
 
@@ -4345,24 +4581,156 @@ onBeforeUnmount(() => {
   .ll-media-actions {
     margin-block-start: 0;
     inline-size: 100%;
-    max-inline-size: 24rem;
+    max-inline-size: 22rem;
   }
 }
 
-.ll-media-action-btn {
+/* 对齐 App CinemaPlayProgressPillLabel：纯白高对比主胶囊 + 内嵌续播进度浅灰填充 */
+.ll-cinema-primary-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
   inline-size: 100%;
+  block-size: 2.875rem;
+  padding-inline: 1.25rem;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 9999px;
+  background: #ffffff;
+  color: #1a1a21;
+  font-size: var(--mp-text-title);
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  box-shadow:
+    0 6px 18px rgba(15, 23, 42, 0.1),
+    0 1px 3px rgba(15, 23, 42, 0.06);
+  transition:
+    transform 160ms ease,
+    box-shadow 160ms ease,
+    background-color 160ms ease,
+    opacity 160ms ease;
+}
+
+.ll-cinema-primary-pill:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow:
+    0 10px 24px rgba(15, 23, 42, 0.14),
+    0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+.ll-cinema-primary-pill:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.ll-cinema-primary-pill:focus-visible {
+  outline: 2px solid var(--mp-ring);
+  outline-offset: 2px;
+}
+
+.ll-cinema-primary-pill:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.ll-cinema-primary-pill__progress {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  background: rgba(15, 23, 42, 0.085);
+  pointer-events: none;
+  transition: inline-size 240ms ease;
+}
+
+.ll-cinema-primary-pill__content {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4375rem;
   min-inline-size: 0;
+  white-space: nowrap;
+}
+
+.ll-cinema-primary-pill__sep {
+  opacity: 0.48;
   font-weight: 600;
 }
 
-.ll-media-action-secondary {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--media-action-gap);
+.ll-cinema-primary-pill__time {
+  opacity: 0.74;
+  font-size: var(--mp-text-body);
+  font-weight: 600;
 }
 
-.ll-media-action-secondary--single {
-  grid-template-columns: minmax(0, 1fr);
+/* 对齐 App 详情页次级极简 44px 圆形图标行 */
+.ll-media-action-icons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.875rem;
+  inline-size: 100%;
+}
+
+.ll-cinema-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 2.75rem;
+  block-size: 2.75rem;
+  border: 1px solid var(--mp-border-subtle);
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--mp-surface) 74%, transparent);
+  color: color-mix(in srgb, var(--mp-fg) 76%, transparent);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  cursor: pointer;
+  transition:
+    transform 160ms ease,
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease,
+    opacity 160ms ease;
+}
+
+.ll-cinema-icon-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  border-color: var(--mp-border);
+  background: color-mix(in srgb, var(--mp-surface) 92%, transparent);
+  color: var(--mp-fg);
+}
+
+.ll-cinema-icon-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.ll-cinema-icon-btn:focus-visible {
+  outline: 2px solid var(--mp-ring);
+  outline-offset: 2px;
+}
+
+.ll-cinema-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ll-cinema-icon-btn.is-played {
+  border-color: var(--mp-success-border);
+  background: var(--mp-success-soft);
+  color: var(--mp-success-fg);
+}
+
+.ll-cinema-icon-btn.is-favorite {
+  border-color: color-mix(in srgb, #ff3b30 36%, transparent);
+  background: color-mix(in srgb, #ff3b30 13%, var(--mp-surface));
+  color: #ff3b30;
+}
+
+.ll-cinema-icon-btn.is-favorite :deep(.v-icon) {
+  transform: scale(1.06);
 }
 
 /* 标语与简介：对齐 MediaDetailView.vue 的无框排布与玻璃主题自动衬底 */
@@ -4427,13 +4795,10 @@ onBeforeUnmount(() => {
 }
 
 :global(
-  html[data-theme='glass'][data-glass-color-scheme='light']
-    .ll-detail-glass
-    .ll-media-action-secondary
-    .v-btn.v-btn--variant-tonal:is(.text-primary, .text-info, .text-success, .text-warning, .text-error)
+  html[data-theme='glass'][data-glass-color-scheme='light'] .ll-detail-glass .ll-media-action-icons .ll-cinema-icon-btn
 ) {
-  border: 1px solid rgba(255, 255, 255, 0.86) !important;
-  background-color: rgba(255, 255, 255, 0.82) !important;
+  border-color: rgba(255, 255, 255, 0.86);
+  background-color: rgba(255, 255, 255, 0.82);
 }
 
 /* 丰富的媒体规格、音轨、字幕、章节与外链卡片 */

@@ -530,18 +530,24 @@ async function resolveLocalLibraryFallback(
     if (!title) return { disabled: true, itemId: '', server: '' }
     const mediaType = mediaDetail.value.type || mediaProps.type
     const expectedTypes = mediaType === '电影' ? ['电影'] : mediaType === '电视剧' ? ['电视剧'] : ['电影', '电视剧']
-    const items = await api.get<Array<{ id?: string | number; item_id?: string | number; title?: string; year?: string | number; type?: string; server?: string }>>(
-      'mediaserver/search',
-      {
-        feedback: 'silent',
-        params: {
-          keyword: title,
-          type: expectedTypes,
-          server: localClient.name || LOCAL_SERVER,
-          limit: 10,
-        },
+    const items = await api.get<
+      Array<{
+        id?: string | number
+        item_id?: string | number
+        title?: string
+        year?: string | number
+        type?: string
+        server?: string
+      }>
+    >('mediaserver/search', {
+      feedback: 'silent',
+      params: {
+        keyword: title,
+        type: expectedTypes,
+        server: localClient.name || LOCAL_SERVER,
+        limit: 10,
       },
-    )
+    })
     if (!Array.isArray(items) || !items.length) return { disabled: true, itemId: '', server: '' }
     const targetTitles = new Set(
       [mediaDetail.value.title, mediaDetail.value.original_title, mediaProps.title]
@@ -996,23 +1002,17 @@ function isEpisodeExists(season: number, episode: number) {
   return existsEpisodes.value[season]?.includes(episode) ?? false
 }
 
-// 计算订阅图标
-const getSubscribeIcon = computed(() => {
-  if (mediaDetail.value.type === '电视剧')
-    return subscribedSeasonNumbers.value.length > 0 ? 'mdi-heart' : 'mdi-heart-outline'
-  if (isSubscribed.value) return 'mdi-heart'
-  else return 'mdi-heart-outline'
-})
+// 是否已存在有效订阅（电影已订阅或电视剧已订阅至少一季）
+const isAnySubscribed = computed(() =>
+  mediaDetail.value.type === '电视剧' ? subscribedSeasonNumbers.value.length > 0 : isSubscribed.value,
+)
 
-// 计算订阅按钮颜色
-const getSubscribeColor = computed(() => {
-  if (mediaDetail.value.type === '电视剧') {
-    if (isAllSeasonsSubscribed.value) return 'error'
-    if (subscribedSeasonNumbers.value.length > 0) return 'warning'
-    return 'warning'
+// 计算订阅图标（对齐 App：主胶囊已订阅用勾选圆标，次级图标用书签轮廓/实心）
+const getSubscribeIcon = computed(() => {
+  if (!hasPlayAction.value) {
+    return isAnySubscribed.value ? 'mdi-check-circle' : 'mdi-bookmark-outline'
   }
-  if (isSubscribed.value) return 'error'
-  else return 'warning'
+  return isAnySubscribed.value ? 'mdi-bookmark' : 'mdi-bookmark-outline'
 })
 
 // 计算订阅按钮文案
@@ -1152,7 +1152,12 @@ async function loadPlayableEpisodeIds(allowLocalFallback = true) {
     })
     if (requestId === playEpisodeIdsRequestId) {
       const normalized = result || {}
-      if (!Object.keys(normalized).length && allowLocalFallback && existsServer.value && !isLocalServer(existsServer.value)) {
+      if (
+        !Object.keys(normalized).length &&
+        allowLocalFallback &&
+        existsServer.value &&
+        !isLocalServer(existsServer.value)
+      ) {
         const fallback = await resolveLocalLibraryFallback(existsServer.value)
         if (fallback?.disabled && fallback.itemId && fallback.server) {
           existsItemId.value = fallback.itemId
@@ -1354,44 +1359,30 @@ useNativePageHeader({
             <span v-if="mediaDetail.genres">{{ getGenresName(mediaDetail.genres || []) }}</span>
           </span>
         </div>
-        <div v-if="actionCount" class="media-actions" :class="{ 'media-actions--wide-first': actionCount % 2 === 1 }">
-          <VBtn
+        <div v-if="actionCount" class="media-actions">
+          <!-- Tier 1：对齐 App 详情页一级居中宽胶囊（优先播放，其次订阅，再次搜索资源） -->
+          <button
             v-if="hasPlayAction"
+            type="button"
             class="media-action-button media-action-button--primary"
-            color="primary"
-            variant="flat"
-            prepend-icon="mdi-play"
-            rounded="pill"
             @click="handlePlay()"
           >
-            {{ t('media.actions.playOnline') }}
-          </VBtn>
-          <VBtn
-            v-if="hasSubscribeAction"
-            class="media-action-button"
-            :class="{ 'media-action-button--primary': !hasPlayAction }"
-            :color="getSubscribeColor"
-            :variant="hasPlayAction ? 'tonal' : 'flat'"
-            rounded="pill"
+            <VIcon icon="mdi-play" size="18" />
+            <span>{{ t('media.actions.playOnline') }}</span>
+          </button>
+          <button
+            v-else-if="hasSubscribeAction"
+            type="button"
+            class="media-action-button media-action-button--primary"
+            :class="{ 'is-subscribed': isAnySubscribed }"
             @click="handleSubscribe()"
           >
-            <template #prepend>
-              <VIcon :icon="getSubscribeIcon" />
-            </template>
-            {{ getSubscribeText }}
-          </VBtn>
-          <VBtn
-            v-if="hasSearchActions"
-            :variant="hasSubscribeAction || hasPlayAction ? 'tonal' : 'flat'"
-            :class="{ 'media-action-button--primary': !hasSubscribeAction && !hasPlayAction }"
-            color="primary"
-            class="media-action-button"
-            rounded="pill"
-          >
-            <template #prepend>
-              <VIcon icon="mdi-magnify" />
-            </template>
-            {{ t('media.actions.searchResource') }}
+            <VIcon :icon="getSubscribeIcon" size="18" />
+            <span>{{ getSubscribeText }}</span>
+          </button>
+          <button v-else-if="hasSearchActions" type="button" class="media-action-button media-action-button--primary">
+            <VIcon icon="mdi-magnify" size="18" />
+            <span>{{ t('media.actions.searchResource') }}</span>
             <VMenu activator="parent" close-on-content-click>
               <VList>
                 <VListItem @click="clickSearch('title')">
@@ -1402,20 +1393,51 @@ useNativePageHeader({
                 </VListItem>
               </VList>
             </VMenu>
-          </VBtn>
-          <VBtn
-            v-if="hasSearchActions"
-            variant="tonal"
-            color="info"
-            class="media-action-button"
-            rounded="pill"
-            @click="handleSubtitleSearch"
-          >
-            <template #prepend>
-              <VIcon icon="mdi-subtitles-outline" />
-            </template>
-            {{ t('media.actions.searchSubtitle') }}
-          </VBtn>
+          </button>
+
+          <!-- Tier 2：对齐 App 详情页次级极简 44px 圆形图标行 -->
+          <div v-if="actionCount > 1" class="media-action-icons">
+            <button
+              v-if="hasPlayAction && hasSubscribeAction"
+              type="button"
+              class="media-action-button media-action-icon"
+              :class="{ 'is-subscribed': isAnySubscribed }"
+              :aria-label="getSubscribeText"
+              @click="handleSubscribe()"
+            >
+              <VIcon :icon="getSubscribeIcon" size="21" />
+              <VTooltip activator="parent" location="bottom">{{ getSubscribeText }}</VTooltip>
+            </button>
+            <button
+              v-if="(hasPlayAction || hasSubscribeAction) && hasSearchActions"
+              type="button"
+              class="media-action-button media-action-icon"
+              :aria-label="t('media.actions.searchResource')"
+            >
+              <VIcon icon="mdi-magnify" size="21" />
+              <VTooltip activator="parent" location="bottom">{{ t('media.actions.searchResource') }}</VTooltip>
+              <VMenu activator="parent" close-on-content-click>
+                <VList>
+                  <VListItem @click="clickSearch('title')">
+                    <VListItemTitle>{{ t('media.search.byTitle') }}</VListItemTitle>
+                  </VListItem>
+                  <VListItem @click="clickSearch('imdbid')">
+                    <VListItemTitle>{{ t('media.search.byImdb') }}</VListItemTitle>
+                  </VListItem>
+                </VList>
+              </VMenu>
+            </button>
+            <button
+              v-if="hasSearchActions"
+              type="button"
+              class="media-action-button media-action-icon"
+              :aria-label="t('media.actions.searchSubtitle')"
+              @click="handleSubtitleSearch"
+            >
+              <VIcon icon="mdi-subtitles-outline" size="21" />
+              <VTooltip activator="parent" location="bottom">{{ t('media.actions.searchSubtitle') }}</VTooltip>
+            </button>
+          </div>
         </div>
       </div>
       <div class="media-overview">
@@ -2151,13 +2173,10 @@ useNativePageHeader({
 }
 
 :global(
-  html[data-theme='glass'][data-glass-color-scheme='light']
-    .media-detail-glass
-    .media-action-secondary
-    .v-btn.v-btn--variant-tonal:is(.text-primary, .text-info, .text-success)
+  html[data-theme='glass'][data-glass-color-scheme='light'] .media-detail-glass .media-action-icons .media-action-icon
 ) {
-  border: 1px solid rgba(255, 255, 255, 0.86) !important;
-  background-color: rgba(255, 255, 255, 0.82) !important;
+  border-color: rgba(255, 255, 255, 0.86);
+  background-color: rgba(255, 255, 255, 0.82);
 }
 
 // 玻璃模式下简介与演职员块与右侧 media-facts 共享同等玻璃材质，避免直接透底导致文字压在深色壁纸上发糊。
@@ -2251,35 +2270,121 @@ a.crew-name {
 }
 
 .media-actions {
-  --media-action-gap: 0.5rem;
-
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--media-action-gap);
-  inline-size: min(100%, 24rem);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.625rem;
+  inline-size: min(100%, 22rem);
   margin-block-start: 1rem;
 }
 
-.media-action-button {
+/* 对齐 App CinemaPrimaryActionPillLabel：纯白主胶囊，已订阅态使用翡翠绿 */
+.media-action-button--primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4375rem;
   inline-size: 100%;
-  min-inline-size: 0;
+  block-size: 2.875rem;
+  padding-inline: 1.25rem;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 9999px;
+  background: #ffffff;
+  color: #1a1a21;
+  font-size: var(--mp-text-title);
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow:
+    0 6px 18px rgba(15, 23, 42, 0.1),
+    0 1px 3px rgba(15, 23, 42, 0.06);
+  transition:
+    transform 160ms ease,
+    box-shadow 160ms ease,
+    background-color 160ms ease,
+    color 160ms ease;
 }
 
-.media-actions--wide-first > .media-action-button:first-child {
-  grid-column: 1 / -1;
+.media-action-button--primary:hover {
+  transform: translateY(-1px);
+  box-shadow:
+    0 10px 24px rgba(15, 23, 42, 0.14),
+    0 2px 6px rgba(15, 23, 42, 0.08);
 }
 
-.media-action-button :deep(.v-btn__content) {
-  white-space: normal;
-  line-height: 1.15;
-  text-align: center;
+.media-action-button--primary:active {
+  transform: scale(0.985);
+}
+
+.media-action-button--primary:focus-visible {
+  outline: 2px solid var(--mp-ring);
+  outline-offset: 2px;
+}
+
+.media-action-button--primary.is-subscribed {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: rgb(var(--v-theme-success));
+  color: #ffffff;
+  box-shadow: 0 6px 18px color-mix(in srgb, rgb(var(--v-theme-success)) 30%, transparent);
+}
+
+.media-action-icons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.875rem;
+  inline-size: 100%;
+}
+
+.media-action-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 2.75rem;
+  block-size: 2.75rem;
+  border: 1px solid var(--mp-border-subtle);
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--mp-surface) 74%, transparent);
+  color: color-mix(in srgb, var(--mp-fg) 76%, transparent);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  cursor: pointer;
+  transition:
+    transform 160ms ease,
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease;
+}
+
+.media-action-icon:hover {
+  transform: translateY(-1px);
+  border-color: var(--mp-border);
+  background: color-mix(in srgb, var(--mp-surface) 92%, transparent);
+  color: var(--mp-fg);
+}
+
+.media-action-icon:active {
+  transform: scale(0.94);
+}
+
+.media-action-icon:focus-visible {
+  outline: 2px solid var(--mp-ring);
+  outline-offset: 2px;
+}
+
+.media-action-icon.is-subscribed {
+  border-color: var(--mp-success-border);
+  background: var(--mp-success-soft);
+  color: var(--mp-success-fg);
 }
 
 @media (width >= 1280px) {
   .media-actions {
     margin-block-start: 0;
     inline-size: 100%;
-    max-inline-size: 24rem;
+    max-inline-size: 22rem;
   }
 }
 

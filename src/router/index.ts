@@ -1,4 +1,4 @@
-import { hasLocalLibrary, LOCAL_SERVER } from '@/utils/localLibrary'
+import { filterAvailableMediaServerClients, hasMediaLibrary } from '@/utils/localLibrary'
 import { isMusicEnabled, isMusicRoute } from '@/utils/musicFeature'
 import { createRouter, createWebHashHistory, type RouteLocationNormalized } from 'vue-router'
 import { configureNProgress } from '@/api/nprogress'
@@ -75,13 +75,13 @@ const router = createRouter({
           path: '/media-library/search',
           component: () => import('../pages/media-library/search.vue'),
           meta: { requiresAuth: true, permission: 'library' },
-          // 直接打开书签时布局尚未装载。只确认当前账号有可见的本地库，不缓存跨账号的探测结果。
+          // 直接打开书签时布局尚未装载。只要当前账号有可用的本地库或外部媒体服务器即可进入搜索页。
           beforeEnter: async () => {
-            if (window.MoviePilotNative?.playbackVersion === 1 || hasLocalLibrary.value) return true
+            if (window.MoviePilotNative?.playbackVersion === 1 || hasMediaLibrary.value) return true
             try {
               const { listMediaServerClients } = await import('@/api/mediaServer')
               const clients = await listMediaServerClients()
-              if (clients.some(row => row.name === LOCAL_SERVER && row.type === 'local')) return true
+              if (filterAvailableMediaServerClients(clients).length > 0) return true
             } catch {
               // 服务不可用时保留原来的应用中心回退。
             }

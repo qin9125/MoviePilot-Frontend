@@ -18,7 +18,7 @@ import {
   sessionPermissions,
   type UserPermissions,
 } from '@/utils/permission'
-import { LOCAL_SERVER } from '@/utils/localLibrary'
+import { filterAvailableMediaServerClients } from '@/utils/localLibrary'
 import { loadRemoteComponentFromModule, type RemoteModule } from '@/utils/federationLoader'
 import { usePluginStyleLease } from '@/composables/usePluginStyleLease'
 import type { MfaMethod } from '@/types/auth'
@@ -664,7 +664,10 @@ async function canEnterLocalLibrary(token: string): Promise<boolean> {
     feedback: 'silent',
     timeout: 8000,
   })
-  return Array.isArray(clients) && clients.some(client => client?.type === 'local' && client.name === LOCAL_SERVER)
+  return (
+    Array.isArray(clients) &&
+    filterAvailableMediaServerClients(clients as Array<{ name?: string; type?: string }>).length > 0
+  )
 }
 
 // 处理登录成功

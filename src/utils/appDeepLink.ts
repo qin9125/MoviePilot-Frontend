@@ -10,6 +10,8 @@
  */
 
 import { isMobileDevice, isMobilePlatform, isIOSDevice } from '@/@core/utils'
+import { LOCAL_SERVER } from '@/utils/localLibrary'
+import { isMusicPlayItem } from '@/utils/music'
 
 // APP类型
 export type AppType = 'plex' | 'jellyfin' | 'emby' | 'zspace' | 'trimemedia' | 'douban'
@@ -76,6 +78,8 @@ interface MediaServerLinkTarget {
   /** 仪表板聚合数据按实际查询来源补齐的配置名。 */
   dashboardServer?: string
   link?: string
+  type?: string
+  item_type?: string
   server_type?: string
   name?: string
 }
@@ -203,17 +207,42 @@ function getMediaServerPlayUrl(target: MediaServerLinkTarget): string | null {
 }
 
 /**
- * 在 MP Web 播放器打开实际媒体条目，目录卡片继续作为浏览入口。
+ * 在 MP Web 媒体库或播放器中打开媒体服务器目标：
+ * - 媒体库分库卡片（含本地与外部服务器）统一进入 `/media-library/local` 对应服务器与分库；
+ * - 音乐条目进入 `/media-library/local` 详情页与迷你音乐播放器；
+ * - 外部影视条目携带配置名进入 `/media-library/play` 独立播放器。
  * @param target 媒体服务器跳转目标
  * @param server 调用方已确定的 MoviePilot 服务器配置名
  */
 export async function openMediaServerItem(target: MediaServerLinkTarget, server?: string): Promise<void> {
-  if (target.server_type?.toLowerCase() === 'local' || target.name) {
+  const resolvedServer = getValidLinkValue(server ?? target.dashboardServer ?? target.server)
+  if (target.name) {
+    const libraryId = getValidLinkValue(target.item_id ?? target.id)
+    const isLocal = target.server_type?.toLowerCase() === 'local' || resolvedServer === LOCAL_SERVER
+    if (isLocal || resolvedServer) {
+      const { default: router } = await import('@/router')
+      const query: Record<string, string> = {}
+      if (!isLocal && resolvedServer) query.server = resolvedServer
+      if (libraryId) query.library = libraryId
+      await router.push({ path: '/media-library/local', query })
+      return
+    }
+    await openMediaServerPage(target)
+    return
+  }
+  if (target.server_type?.toLowerCase() === 'local' || resolvedServer === LOCAL_SERVER) {
     await openMediaServerPage(target)
     return
   }
   const itemId = getTargetItemId(target) ?? getValidLinkValue(target.id)
   if (!itemId) return
+  if (isMusicPlayItem(target)) {
+    const { default: router } = await import('@/router')
+    const query: Record<string, string> = { item: itemId }
+    if (resolvedServer) query.server = resolvedServer
+    await router.push({ path: '/media-library/local', query })
+    return
+  }
   // 在异步加载路由前预留窗口，保留浏览器本次点击的用户手势；
   // 移动端另开标签页会破坏返回手势，改为站内跳转。
   const opened = typeof window !== 'undefined' && !isMobilePlatform() ? window.open('about:blank', '_blank') : null
@@ -221,7 +250,7 @@ export async function openMediaServerItem(target: MediaServerLinkTarget, server?
   const query = {
     item: itemId,
     // 空值表示由旧后端解析实际来源；未提供此键的既有本地链接仍默认本地库。
-    server: getValidLinkValue(server ?? target.dashboardServer ?? target.server) ?? '',
+    server: resolvedServer ?? '',
   }
   if (opened) {
     opened.opener = null

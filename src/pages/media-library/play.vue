@@ -8,6 +8,7 @@ import { closeGlobalAudioPlayer } from '@/composables/useGlobalAudioPlayer'
 import { getApiErrorMessage, resolveConnectionFailureReason } from '@/api/client'
 import { isAxiosError } from 'axios'
 import MediaArtworkPlaceholder from '@/components/MediaArtworkPlaceholder.vue'
+import { getProxyImageUrl } from '@/utils/imageUtils'
 import {
   canDirectStreamVideo,
   defaultLocalSource,
@@ -86,6 +87,7 @@ interface PlayDetail {
   played?: boolean
   played_percentage?: number
   unplayed_count?: number
+  use_cookies?: boolean | null
   media_sources?: MediaSource[]
 }
 
@@ -103,6 +105,7 @@ interface QueueEpisode {
   played?: boolean
   played_percentage?: number
   percent?: number
+  use_cookies?: boolean | null
 }
 
 /** 服务端随清单返回的外部字幕。 */
@@ -190,6 +193,18 @@ const activeServer = ref<string | undefined>(LOCAL_SERVER)
 /** 仅使用当前服务器的 MP 代理，兼容反代域名、HTTPS 与子路径部署。 */
 function playbackResource(raw?: string | null): string {
   return mediaServerResource(raw, activeServer.value)
+}
+
+/** 解析选集与连播卡片的海报剧照：本地库走内置代理流，外部媒体服务器回退统一图片代理。 */
+function artworkResource(raw?: string | null, useCookies?: boolean | null): string {
+  if (!raw) return ''
+  const direct = playbackResource(raw)
+  if (direct) return direct
+  if (!activeServer.value || activeServer.value === LOCAL_SERVER) return ''
+  return getProxyImageUrl(raw, {
+    maxWidth: 480,
+    useCookies: Boolean(useCookies ?? detail.value?.use_cookies),
+  })
 }
 
 const stageRef = ref<HTMLElement | null>(null)
@@ -798,7 +813,9 @@ async function loadStreamForSource(
     updateMediaCapabilities()
     void refreshDecodeCapability(seq)
 
-    const resumeSec = preserveSeconds !== null ? preserveSeconds : (data.resume_position_ms ?? 0) / 1000
+    const startFromBeginning = route.query.restart === '1'
+    const resumeSec =
+      preserveSeconds !== null ? preserveSeconds : startFromBeginning ? 0 : (data.resume_position_ms ?? 0) / 1000
     const useHls = isHlsSource.value
     handleWaiting()
 
@@ -992,10 +1009,15 @@ function handleLoadedMetadata() {
     })
   }
 
-  // 恢复断点或版本切换进度
+  // 恢复断点或版本切换进度；用户显式点击「从头播放」时忽略服务端旧断点。
+  const startFromBeginning = route.query.restart === '1'
   const targetOffset =
-    pendingSeekSeconds !== null ? pendingSeekSeconds : (manifest.value?.resume_position_ms ?? 0) / 1000
-  const wasResume = pendingSeekSeconds === null && targetOffset > 5
+    pendingSeekSeconds !== null
+      ? pendingSeekSeconds
+      : startFromBeginning
+        ? 0
+        : (manifest.value?.resume_position_ms ?? 0) / 1000
+  const wasResume = pendingSeekSeconds === null && !startFromBeginning && targetOffset > 5
   pendingSeekSeconds = null
   if (targetOffset > 0.5 && (!Number.isFinite(el.duration) || targetOffset < el.duration - 2)) {
     el.currentTime = targetOffset
@@ -1665,21 +1687,11 @@ function closePlayerWindow() {
     router.back()
     return
   }
-  if (activeServer.value !== LOCAL_SERVER) {
-    void router.replace('/')
-    return
-  }
-  if (detail.value) {
-    void router.replace({
-      path: '/media-library/local',
-      query: {
-        ...(route.query.library ? { library: String(route.query.library) } : {}),
-        item: detail.value.item_id,
-      },
-    })
-  } else {
-    void router.replace('/media-library/local')
-  }
+  const query: Record<string, string> = {}
+  if (activeServer.value && activeServer.value !== LOCAL_SERVER) query.server = activeServer.value
+  if (route.query.library) query.library = String(route.query.library)
+  if (detail.value?.item_id) query.item = detail.value.item_id
+  void router.replace({ path: '/media-library/local', query })
 }
 
 /** 切换章节或选集侧栏。 */
@@ -1975,8 +1987,18 @@ onBeforeUnmount(() => {
       <div v-if="upNextVisible && nextEpisode && activePopover === 'none'" class="cinema-upnext">
         <div class="cinema-upnext__thumb">
           <img
-            v-if="playbackResource(nextEpisode.thumb || nextEpisode.backdrop || detail?.backdrop || detail?.poster)"
-            :src="playbackResource(nextEpisode.thumb || nextEpisode.backdrop || detail?.backdrop || detail?.poster)"
+            v-if="
+              artworkResource(
+                nextEpisode.thumb || nextEpisode.backdrop || detail?.backdrop || detail?.poster,
+                nextEpisode.use_cookies,
+              )
+            "
+            :src="
+              artworkResource(
+                nextEpisode.thumb || nextEpisode.backdrop || detail?.backdrop || detail?.poster,
+                nextEpisode.use_cookies,
+              )
+            "
             :alt="nextEpisode.title"
           />
           <MediaArtworkPlaceholder v-else kind="episode" orientation="landscape" compact />
@@ -2465,8 +2487,8 @@ onBeforeUnmount(() => {
           >
             <div class="cinema-queue-row__thumb">
               <img
-                v-if="playbackResource(ep.thumb || ep.backdrop || detail?.backdrop || detail?.poster)"
-                :src="playbackResource(ep.thumb || ep.backdrop || detail?.backdrop || detail?.poster)"
+                v-if="artworkResource(ep.thumb || ep.backdrop || detail?.backdrop || detail?.poster, ep.use_cookies)"
+                :src="artworkResource(ep.thumb || ep.backdrop || detail?.backdrop || detail?.poster, ep.use_cookies)"
                 :alt="ep.title"
               />
               <MediaArtworkPlaceholder v-else kind="episode" orientation="landscape" compact />

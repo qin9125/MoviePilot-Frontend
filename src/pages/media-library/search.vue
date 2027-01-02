@@ -17,7 +17,7 @@ import {
   getNativePlaybackArtworkURL,
   playMediaServerLibraryItem,
 } from '@/utils/mediaPlayback'
-import { formatMediaServerName, isLocalServer, LOCAL_SERVER, localResource } from '@/utils/localLibrary'
+import { formatMediaServerName, isLocalServer, localResource } from '@/utils/localLibrary'
 import { isMusicEnabled } from '@/utils/musicFeature'
 import { useI18n } from 'vue-i18n'
 
@@ -57,7 +57,13 @@ const isNativePlayback = computed(() => canUseNativeMediaPlayback())
 const webPageTitle = computed(() =>
   keyword.value ? `${t('dialog.searchBar.mediaLibrary')}: ${keyword.value}` : t('dialog.searchBar.mediaLibrary'),
 )
-const webCards = computed<LocalLibraryCardItem[]>(() =>
+/** Web 媒体库搜索卡片结构，额外保留所属媒体服务器名称用于跨服跳转与图片代理。 */
+interface WebSearchCardItem extends LocalLibraryCardItem {
+  server?: string
+  server_type?: string
+}
+
+const webCards = computed<WebSearchCardItem[]>(() =>
   results.value
     .filter(item => Boolean(item.item_id ?? item.id))
     .map(item => ({
@@ -70,6 +76,9 @@ const webCards = computed<LocalLibraryCardItem[]>(() =>
       played: item.played,
       percent: item.percent,
       unplayed_count: item.unplayed_count,
+      use_cookies: item.use_cookies,
+      server: item.server,
+      server_type: item.server_type,
     })),
 )
 const filterOptions = computed<Array<{ value: LibraryFilter; label: string }>>(() => [
@@ -146,12 +155,12 @@ function resolveLocalItemType(item: MediaServerPlayItem): string {
   return 'Movie'
 }
 
-/** 为渐进卡片网格提供稳定的本地条目键。 */
-function cardKey(item: LocalLibraryCardItem): string {
-  return item.item_id
+/** 为渐进卡片网格提供跨媒体服务器稳定的条目键。 */
+function cardKey(item: WebSearchCardItem): string {
+  return `${item.server || ''}:${item.item_id}`
 }
 
-/** 原生端保留跨服务器搜索，Web 仅请求本地媒体库并展示统一媒体卡片。 */
+/** 统一跨服务器搜索已配置的本地库与外部媒体服务器；Web 展示统一卡片并进入对应服务器的详情页。 */
 async function searchLibrary() {
   const query = keyword.value
   const generation = ++requestGeneration.value
@@ -168,13 +177,12 @@ async function searchLibrary() {
     const native = canUseNativeMediaPlayback()
     const types = native && activeFilter.value !== 'all' ? [activeFilter.value] : defaultTypes
     const items = await api.get<MediaServerPlayItem[]>('mediaserver/search', {
-      params: { keyword: query, type: types, limit: 40, ...(!native ? { server: LOCAL_SERVER } : {}) },
+      params: { keyword: query, type: types, limit: 40 },
       paramsSerializer: { indexes: null },
       feedback: 'silent',
     })
     if (generation === requestGeneration.value) {
-      // 兼容不识别 server 参数的旧服务，纯 Web 下只展示本地媒体库结果。
-      results.value = (items || []).filter(item => native || isLocalServer(item.server, item.server_type))
+      results.value = items || []
     }
   } catch (error) {
     console.error(error)
@@ -276,15 +284,19 @@ function playTrack(item: MediaServerPlayItem) {
   if (!opened) openLocal(String(itemId), item.server)
 }
 
-/** 纯 Web 会话在同源播放器中打开本地结果，外部来源保留原生端播放约定。 */
+/** 纯 Web 会话在同源播放器中打开结果，携带所属媒体服务器来源。 */
 function openLocal(item: string, server: string) {
-  if (isLocalServer(server)) void router.push({ path: '/media-library/play', query: { item } })
+  const query: Record<string, string> = { item }
+  if (server && !isLocalServer(server)) query.server = server
+  void router.push({ path: '/media-library/play', query })
 }
 
-/** 纯 Web 下点击媒体库卡片直接进入本地媒体库项目详情页。 */
-function openLocalDetail(item: Pick<LocalLibraryCardItem, 'item_id'>) {
+/** 纯 Web 下点击媒体库卡片直接进入对应媒体服务器的项目详情页。 */
+function openLocalDetail(item: Pick<WebSearchCardItem, 'item_id' | 'server' | 'server_type'>) {
   if (!item.item_id) return
-  void router.push({ path: '/media-library/local', query: { item: item.item_id } })
+  const query: Record<string, string> = { item: item.item_id }
+  if (item.server && !isLocalServer(item.server, item.server_type)) query.server = item.server
+  void router.push({ path: '/media-library/local', query })
 }
 
 /** 按所选季集条目打开原生视频播放器，并将服务器来源一并传给后端。 */
@@ -364,6 +376,7 @@ useNativePageHeader({ title: () => t('dialog.searchBar.mediaLibrary') })
           <template #default="{ item }">
             <LocalLibraryCard
               :item="item"
+              :server="item.server"
               variant="poster"
               @open="openLocalDetail(item)"
               @play="openLocalDetail(item)"

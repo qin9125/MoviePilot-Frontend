@@ -601,7 +601,11 @@ watch(
 
 // 会话退出时清空入口，旧实例的晚到响应不能向新账号展示库。
 watch(
-  [() => userStore.userID, () => hasPermission(userPermissions.value, 'library')],
+  [
+    () => userStore.userID,
+    () => hasPermission(userPermissions.value, 'library'),
+    () => globalSettingsStore.globalSettings?.MUSIC_ENABLE,
+  ],
   ([id, canBrowse], _old, onCleanup) => {
     setLocalLibraryVisible(false)
     setMountedMediaServerVisible(false)

@@ -105,6 +105,7 @@ export default {
     'seasonsTitle': 'Seasons',
     'episodesTitle': 'Episodes',
     'seasonEpisodesTitle': 'More in this season',
+    'collectionItemsTitle': 'Collection items',
     'castTitle': 'Cast & Crew',
     'mediaSpecTitle': 'Media info',
     'videoTrack': 'Video',

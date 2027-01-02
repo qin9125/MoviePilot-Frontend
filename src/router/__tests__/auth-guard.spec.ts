@@ -122,13 +122,17 @@ describe('authentication route guard', () => {
     expect(routerMocks.next).toHaveBeenCalledWith('/login')
   })
 
-  it('媒体库搜索检查独立媒体库权限，浏览器书签只对已授权本地成员开放', async () => {
+  it('媒体库搜索检查独立媒体库权限，配置任意可用媒体服务器即可在浏览器进入', async () => {
     const library = routerMocks.routes
       .flatMap(route => route.children || [])
       .find(route => route.path === '/media-library/search')
     expect(library?.meta).toEqual({ requiresAuth: true, permission: 'library' })
-    server.use(http.get('*/mediaserver/clients', () => apiJson([{ name: '外部', type: 'emby' }])))
+    server.use(http.get('*/mediaserver/clients', () => apiJson([])))
     expect(await library?.beforeEnter?.()).toBe('/apps')
+    server.use(http.get('*/mediaserver/clients', () => apiJson([{ name: 'MoviePilot Local', type: 'emby' }])))
+    expect(await library?.beforeEnter?.()).toBe('/apps')
+    server.use(http.get('*/mediaserver/clients', () => apiJson([{ name: '外部', type: 'emby' }])))
+    expect(await library?.beforeEnter?.()).toBe(true)
     server.use(http.get('*/mediaserver/clients', () => apiJson([{ name: 'MoviePilot Local', type: 'local' }])))
     expect(await library?.beforeEnter?.()).toBe(true)
     server.use(http.get('*/mediaserver/clients', () => apiJson([])))
